@@ -1,0 +1,1362 @@
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const hud = document.getElementById("hud");
+const term = document.getElementById("terminal");
+const cmdInput = document.getElementById("cmd");
+const soundToggle = document.getElementById("sound-toggle");
+let gameAudio = null;
+let gameAudioMaster = null;
+let gameNoiseBuffer = null;
+let gameSoundsEnabled = true;
+const gameSoundCooldowns = new Map();
+
+function updateSoundToggle() {
+  soundToggle.textContent = gameSoundsEnabled ? "Sound: On" : "Sound: Off";
+  soundToggle.setAttribute("aria-pressed", String(gameSoundsEnabled));
+}
+
+function initializeGameAudio() {
+  if (!gameSoundsEnabled) return;
+  if (!gameAudio) {
+    const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextConstructor) {
+      gameSoundsEnabled = false;
+      soundToggle.disabled = true;
+      soundToggle.textContent = "Sound unavailable";
+      soundToggle.setAttribute("aria-pressed", "false");
+      showMessage("Sound is not supported by this browser.");
+      return;
+    }
+    gameAudio = new AudioContextConstructor();
+    gameAudioMaster = gameAudio.createGain();
+    gameAudioMaster.gain.value = 0.22;
+    gameAudioMaster.connect(gameAudio.destination);
+  }
+  if (gameAudio.state === "suspended") {
+    gameAudio.resume().catch(() => {
+      showMessage("Sound could not start. Try toggling sound again.");
+    });
+  }
+}
+
+function playGameSound(name, detail = "") {
+  if (!gameSoundsEnabled || !gameAudio || !gameAudioMaster || gameAudio.state === "closed") return;
+  const now = gameAudio.currentTime;
+  const cooldown = name === "enemyShot" ? 0.18
+    : name === "allyShot" ? 0.12
+      : name === "playerHit" ? 0.28
+        : name === "bossHit" ? 0.12
+          : name === "enemyHit" ? 0.04
+            : name === "enemyKill" ? 0.05 : 0;
+  const lastPlayed = gameSoundCooldowns.get(name) || 0;
+  if (now - lastPlayed < cooldown) return;
+  gameSoundCooldowns.set(name, now);
+
+  const tone = (frequency, endFrequency, duration, waveform = "sine", volume = 0.25, delay = 0) => {
+    const oscillator = gameAudio.createOscillator();
+    const envelope = gameAudio.createGain();
+    const start = now + delay;
+    oscillator.type = waveform;
+    oscillator.frequency.setValueAtTime(Math.max(1, frequency), start);
+    oscillator.frequency.exponentialRampToValueAtTime(Math.max(1, endFrequency), start + duration);
+    envelope.gain.setValueAtTime(0.0001, start);
+    envelope.gain.linearRampToValueAtTime(volume, start + Math.min(0.008, duration / 3));
+    envelope.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    oscillator.connect(envelope);
+    envelope.connect(gameAudioMaster);
+    oscillator.start(start);
+    oscillator.stop(start + duration);
+  };
+  const noise = (duration, volume = 0.16, cutoff = 2400, delay = 0) => {
+    if (!gameNoiseBuffer) {
+      gameNoiseBuffer = gameAudio.createBuffer(1, gameAudio.sampleRate, gameAudio.sampleRate);
+      const samples = gameNoiseBuffer.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1;
+    }
+    const source = gameAudio.createBufferSource();
+    const filter = gameAudio.createBiquadFilter();
+    const envelope = gameAudio.createGain();
+    const start = now + delay;
+    source.buffer = gameNoiseBuffer;
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(cutoff, start);
+    envelope.gain.setValueAtTime(volume, start);
+    envelope.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    source.connect(filter);
+    filter.connect(envelope);
+    envelope.connect(gameAudioMaster);
+    source.start(start);
+    source.stop(start + duration);
+  };
+
+  if (name === "shot" || name === "allyShot" || name === "enemyShot") {
+    const frequencies = detail === "shotgun" ? [125, 45, 0.13]
+      : detail === "machinegun" ? [360, 105, 0.065]
+        : detail === "rifle" ? [210, 58, 0.11] : [270, 75, 0.085];
+    const volume = name === "enemyShot" ? 0.08 : name === "allyShot" ? 0.055 : 0.19;
+    tone(frequencies[0], frequencies[1], frequencies[2], "sawtooth", volume);
+    noise(frequencies[2] * 0.7, volume * 0.7, detail === "shotgun" ? 1200 : 3200);
+  } else if (name === "enemyHit") {
+    tone(620, 280, 0.045, "triangle", 0.08);
+  } else if (name === "enemyKill") {
+    tone(360, 150, 0.1, "triangle", 0.13);
+  } else if (name === "bossHit") {
+    tone(145, 75, 0.16, "square", 0.17);
+    noise(0.11, 0.09, 900);
+  } else if (name === "bossDeath") {
+    tone(190, 65, 0.5, "sawtooth", 0.2);
+    tone(392, 784, 0.55, "triangle", 0.14, 0.12);
+  } else if (name === "playerHit") {
+    tone(180, 55, 0.2, "sawtooth", 0.2);
+    noise(0.14, 0.18, 1100);
+  } else if (name === "reload") {
+    tone(520, 360, 0.055, "square", 0.1);
+    tone(420, 680, 0.07, "square", 0.1, 0.16);
+  } else if (name === "dash") {
+    tone(500, 140, 0.18, "sine", 0.13);
+    noise(0.12, 0.08, 1800);
+  } else if (name === "ability") {
+    tone(360, 720, 0.16, "triangle", 0.13);
+    tone(540, 920, 0.2, "sine", 0.11, 0.1);
+  } else if (name === "ammoPickup") {
+    tone(440, 660, 0.09, "square", 0.09);
+  } else if (name === "cashPickup") {
+    tone(740, 1120, 0.12, "sine", 0.12);
+    tone(980, 1380, 0.1, "sine", 0.09, 0.08);
+  } else if (name === "heal") {
+    tone(420, 760, 0.24, "sine", 0.12);
+  } else if (name === "explosion") {
+    tone(100, 28, 0.42, "sawtooth", 0.22);
+    noise(0.48, 0.24, 700);
+  } else if (name === "nuke") {
+    tone(72, 18, 1.1, "sawtooth", 0.28);
+    tone(44, 24, 1.3, "sine", 0.22, 0.08);
+    noise(0.95, 0.28, 420, 0.06);
+  } else if (name === "purchase" || name === "upgrade") {
+    tone(520, 780, 0.1, "triangle", 0.12);
+    tone(780, 1040, 0.12, "triangle", 0.12, 0.09);
+  } else if (name === "levelUp") {
+    tone(440, 660, 0.18, "triangle", 0.14);
+    tone(660, 880, 0.2, "triangle", 0.14, 0.13);
+    tone(880, 1180, 0.24, "triangle", 0.14, 0.27);
+  } else if (name === "bossAlert") {
+    tone(130, 110, 0.55, "sawtooth", 0.16);
+    tone(98, 82, 0.7, "sawtooth", 0.13, 0.42);
+  } else if (name === "victory") {
+    [523, 659, 784, 1047].forEach((frequency, index) =>
+      tone(frequency, frequency * 1.04, 0.3, "triangle", 0.14, index * 0.14));
+  } else if (name === "ui") {
+    tone(620, 820, 0.045, "sine", 0.055);
+  } else if (name === "error") {
+    tone(220, 150, 0.12, "square", 0.09);
+  }
+}
+
+function toggleGameSound() {
+  gameSoundsEnabled = !gameSoundsEnabled;
+  updateSoundToggle();
+  if (gameSoundsEnabled) {
+    initializeGameAudio();
+  } else if (gameAudioMaster && gameAudio) {
+    gameAudioMaster.gain.setTargetAtTime(0, gameAudio.currentTime, 0.02);
+  }
+  if (gameSoundsEnabled && gameAudioMaster && gameAudio) {
+    gameAudioMaster.gain.setTargetAtTime(0.22, gameAudio.currentTime, 0.02);
+    playGameSound("ui");
+  }
+}
+
+soundToggle.addEventListener("click", toggleGameSound);
+updateSoundToggle();
+document.addEventListener("pointerdown", (event) => {
+  if (!event.target.closest("#sound-toggle")) initializeGameAudio();
+});
+document.addEventListener("keydown", (event) => {
+  if (!event.target.closest("#sound-toggle")) initializeGameAudio();
+});
+document.addEventListener("click", (event) => {
+  if (event.target instanceof Element && event.target.closest("button") &&
+      !event.target.closest("#sound-toggle")) playGameSound("ui");
+});
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resize);
+resize();
+
+const WORLD_WIDTH = Math.max(2800, canvas.width * 2.5);
+const WORLD_HEIGHT = Math.max(1900, canvas.height * 2.5);
+const RIVER_TOP = 1210;
+const RIVER_BOTTOM = 1340;
+const ROAD_WIDTH = 82;
+const ROAD_XS = Array.from({ length: 4 }, (_, column) => 410 + column * 520);
+const ROAD_YS = [385, 755, 1125];
+
+const keys = {};
+const mouse = { x: canvas.width / 2, y: canvas.height / 2, down: false };
+let godMode = false;
+let cash = 0;
+let kills = 0;
+let level = 1;
+let levelKills = 0;
+let bossActive = false;
+let gameWon = false;
+let mapId = 0;
+let nukeCount = 0;
+let currentSkin = "default";
+let keyHireCount = 0;
+let keyWageTimer = 60;
+let statusMessage = "WASD move | Mouse shoot | Space dash | R reload | Q special";
+let statusTimer = 0;
+
+const weapons = {
+  pistol: { name: "Pistol", cost: 0, owned: true, damage: 15, fireRate: 0.14, pellets: 1, spread: 0.04, speed: 600, color: "#ffd166" },
+  shotgun: { name: "Shotgun", cost: 450, owned: false, damage: 12, fireRate: 0.72, pellets: 7, spread: 0.48, speed: 520, color: "#ff9f68" },
+  machinegun: { name: "Machine Gun", cost: 900, owned: false, damage: 8, fireRate: 0.075, pellets: 1, spread: 0.1, speed: 650, color: "#f4ea73" },
+  rifle: { name: "Rifle", cost: 1400, owned: false, damage: 32, fireRate: 0.48, pellets: 1, spread: 0.015, speed: 900, color: "#d8d2ff" }
+};
+
+const skins = {
+  default: { cost: 0, owned: true, color: "#4cc9f0", style: "default", perk: "No bonus" },
+  army: { cost: 250, owned: false, color: "#768c46", style: "army", perk: "Take 25% less damage" },
+  furry: { cost: 500, owned: false, color: "#d89562", style: "furry", perk: "Move 20% faster" },
+  neon: { cost: 750, owned: false, color: "#d17aff", style: "neon", perk: "Shoot 20% faster" },
+  fox: { cost: 1000, owned: false, color: "#f08c38", style: "fox", perk: "Earn 25% more bounty cash" }
+};
+
+let equippedWeapon = "pistol";
+const keysTeam = [];
+const player = {
+  x: WORLD_WIDTH / 2, y: 1145, r: 14, speed: 220,
+  hp: 100, maxHp: 100, ammo: 12, maxAmmo: 12,
+  reloading: false, dashCooldown: 0, ultCharge: 100, fireTimer: 0
+};
+
+const upgradeLevels = { speed: 0, damage: 0, health: 0, ammo: 0 };
+const bullets = [];
+const enemies = [];
+const crates = [];
+const explosions = [];
+const buildings = [];
+const trees = [];
+const grass = [];
+const visionRange = 360;
+const visionHalfAngle = Math.PI / 6;
+
+function addWall(building, x, y, width, height) {
+  building.walls.push({ x, y, width, height });
+}
+
+function addDoorwayWall(building, x, y, length, thickness, horizontal, openingAt, openingWidth) {
+  const before = openingAt - openingWidth / 2;
+  const after = openingAt + openingWidth / 2;
+  if (before > 0) {
+    addWall(
+      building,
+      x,
+      y,
+      horizontal ? before : thickness,
+      horizontal ? thickness : before
+    );
+  }
+  if (length > after) {
+    addWall(
+      building,
+      horizontal ? x + after : x,
+      y + (horizontal ? 0 : after),
+      horizontal ? length - after : thickness,
+      horizontal ? thickness : length - after
+    );
+  }
+}
+
+function addMultiDoorwayWall(building, x, y, length, thickness, openings, openingWidth) {
+  let segmentStart = 0;
+  openings.sort((a, b) => a - b).forEach((openingAt) => {
+    const segmentEnd = openingAt - openingWidth / 2;
+    if (segmentEnd > segmentStart) {
+      addWall(building, x, y + segmentStart, thickness, segmentEnd - segmentStart);
+    }
+    segmentStart = openingAt + openingWidth / 2;
+  });
+  if (length > segmentStart) {
+    addWall(building, x, y + segmentStart, thickness, length - segmentStart);
+  }
+}
+
+function createBuilding(column, row) {
+  const width = 300;
+  const height = 245;
+  const x = mapId === 0 ? 70 + column * 520 : 105 + column * 510;
+  const y = mapId === 0 ? [100, 470, 840, 1450][row] : [130, 500, 870, 1450][row];
+  const types = ["house", "house", "market", "cafe", "clinic", "shop", "house", "workshop"];
+  const newMapTypes = ["bunker", "factory", "lab", "ruins", "armory", "outpost", "hangar", "ruins"];
+  const type = mapId === 1 ? newMapTypes[(column * 3 + row * 5) % newMapTypes.length]
+    : row === 0 && column === 2 ? "market"
+    : row === 1 && column === 1 ? "cafe"
+    : types[(column * 3 + row * 5) % types.length];
+  const building = {
+    x, y, width, height, type,
+    walls: [],
+    floor: type === "factory" ? "#626865"
+      : type === "lab" ? "#697d80"
+      : type === "bunker" ? "#68665b"
+      : type === "ruins" ? "#78675d"
+      : type === "armory" ? "#666f5e"
+      : type === "outpost" ? "#756b59"
+      : type === "hangar" ? "#747779"
+      : type === "market" ? "#b9a17c"
+      : type === "cafe" ? "#9a795f"
+      : type === "clinic" ? "#d3d4c6"
+      : type === "shop" ? "#b5aa84"
+      : "#887e67"
+  };
+  const wall = 12;
+
+  addWall(building, x, y, width, wall);
+  addWall(building, x, y, wall, height);
+  addWall(building, x + width - wall, y, wall, height);
+  addDoorwayWall(building, x, y + height - wall, width, wall, true, width / 2, 64);
+  const partitionLength = height - wall * 2;
+  addMultiDoorwayWall(
+    building,
+    x + width / 2,
+    y + wall,
+    partitionLength,
+    wall,
+    [70, partitionLength - 28],
+    56
+  );
+  addDoorwayWall(building, x + wall, y + height * 0.55, width - wall * 2, wall, true, width * 0.72, 56);
+  buildings.push(building);
+}
+
+function isInBuilding(x, y, inset = 18) {
+  return buildings.some((building) =>
+    x > building.x + inset && x < building.x + building.width - inset &&
+    y > building.y + inset && y < building.y + building.height - inset
+  );
+}
+
+function isOnBridge(x, radius = 0) {
+  return ROAD_XS.some((roadX) =>
+    Math.abs(x - (roadX + ROAD_WIDTH / 2)) < ROAD_WIDTH / 2 - radius
+  );
+}
+
+function circleHitsRect(x, y, radius, rect) {
+  const nearestX = Math.max(rect.x, Math.min(x, rect.x + rect.width));
+  const nearestY = Math.max(rect.y, Math.min(y, rect.y + rect.height));
+  return Math.hypot(x - nearestX, y - nearestY) < radius;
+}
+
+function hitsWall(x, y, radius) {
+  return buildings.some((building) =>
+    building.walls.some((wall) => circleHitsRect(x, y, radius, wall))
+  );
+}
+
+function hitsTree(x, y, radius) {
+  return trees.some((tree) => Math.hypot(x - tree.x, y - tree.y) < radius + tree.radius * 0.58);
+}
+
+function blockedAt(x, y, radius) {
+  if (x < radius || x > WORLD_WIDTH - radius || y < radius || y > WORLD_HEIGHT - radius) return true;
+  if (y + radius > RIVER_TOP && y - radius < RIVER_BOTTOM && !isOnBridge(x, radius)) return true;
+  return hitsWall(x, y, radius) || hitsTree(x, y, radius);
+}
+
+function moveActor(actor, dx, dy) {
+  if (!blockedAt(actor.x + dx, actor.y, actor.r)) actor.x += dx;
+  if (!blockedAt(actor.x, actor.y + dy, actor.r)) actor.y += dy;
+}
+
+function createScenery() {
+  for (let i = 0; i < 720; i++) {
+    const x = Math.random() * WORLD_WIDTH;
+    const y = Math.random() * WORLD_HEIGHT;
+    if (y > RIVER_TOP - 35 && y < RIVER_BOTTOM + 35) continue;
+    if (buildings.some((building) =>
+      x > building.x - 20 && x < building.x + building.width + 20 &&
+      y > building.y - 20 && y < building.y + building.height + 20
+    )) continue;
+    if (ROAD_XS.some((roadX) => Math.abs(x - roadX) < ROAD_WIDTH + 25) ||
+        ROAD_YS.some((roadY) => Math.abs(y - roadY) < ROAD_WIDTH + 25)) continue;
+    grass.push({ x, y, size: 2 + Math.random() * 4, shade: Math.floor(Math.random() * 3) });
+  }
+
+  for (let i = 0; i < (mapId === 0 ? 170 : 90); i++) {
+    const x = 25 + Math.random() * (WORLD_WIDTH - 50);
+    const y = 25 + Math.random() * (WORLD_HEIGHT - 50);
+    if (y > RIVER_TOP - 45 && y < RIVER_BOTTOM + 45) continue;
+    if (isInBuilding(x, y, 35)) continue;
+    if (ROAD_XS.some((roadX) => Math.abs(x - roadX) < ROAD_WIDTH + 45) ||
+        ROAD_YS.some((roadY) => Math.abs(y - roadY) < ROAD_WIDTH + 45)) continue;
+    const radius = 15 + Math.random() * 10;
+    if (Math.hypot(x - player.x, y - player.y) < 120) continue;
+    trees.push({ x, y, radius, shade: Math.floor(Math.random() * 3) });
+  }
+}
+
+function setupMap() {
+  buildings.length = 0;
+  trees.length = 0;
+  grass.length = 0;
+  for (let row = 0; row < 4; row++) {
+    for (let column = 0; column < 5; column++) createBuilding(column, row);
+  }
+  createScenery();
+}
+setupMap();
+
+function cameraPosition() {
+  return {
+    x: Math.max(0, Math.min(WORLD_WIDTH - canvas.width, player.x - canvas.width / 2)),
+    y: Math.max(0, Math.min(WORLD_HEIGHT - canvas.height, player.y - canvas.height / 2))
+  };
+}
+
+function screenToWorld(x, y) {
+  const camera = cameraPosition();
+  return { x: x + camera.x, y: y + camera.y };
+}
+
+function fireWeapon(angle, damage = weapons[equippedWeapon].damage) {
+  const weapon = weapons[equippedWeapon];
+  playGameSound("shot", equippedWeapon);
+  for (let pellet = 0; pellet < weapon.pellets; pellet++) {
+    const spread = (Math.random() - 0.5) * weapon.spread;
+    const shotAngle = angle + spread;
+    bullets.push({
+      x: player.x, y: player.y,
+      vx: Math.cos(shotAngle) * weapon.speed,
+      vy: Math.sin(shotAngle) * weapon.speed,
+      life: 1.5, damage, color: weapon.color, owner: "player"
+    });
+  }
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "~" || e.key === "`" || e.key === "/") {
+    e.preventDefault();
+    term.style.display = term.style.display === "block" ? "none" : "block";
+    if (term.style.display === "block") cmdInput.focus();
+    return;
+  }
+  if (term.style.display === "block") return;
+
+  keys[e.key.toLowerCase()] = true;
+  if (e.code === "Space" && player.dashCooldown <= 0) {
+    const target = screenToWorld(mouse.x, mouse.y);
+    const angle = Math.atan2(target.y - player.y, target.x - player.x);
+    moveActor(player, Math.cos(angle) * 90, Math.sin(angle) * 90);
+    player.dashCooldown = 1.5;
+    playGameSound("dash");
+  }
+  if (e.key.toLowerCase() === "r" && !player.reloading && player.ammo < player.maxAmmo) {
+    player.reloading = true;
+    playGameSound("reload");
+    setTimeout(() => { player.ammo = player.maxAmmo; player.reloading = false; }, 900);
+  }
+  if (e.key.toLowerCase() === "q" && player.ultCharge >= 100) {
+    playGameSound("ability");
+    player.ultCharge = 0;
+    for (let i = 0; i < 24; i++) {
+      const angle = (Math.PI * 2 * i) / 24;
+      bullets.push({
+        x: player.x, y: player.y, vx: Math.cos(angle) * 520, vy: Math.sin(angle) * 520,
+        life: 1.2, damage: 35, color: "#b8f2e6", owner: "player"
+      });
+    }
+  }
+});
+
+window.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+window.addEventListener("mousemove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
+window.addEventListener("mousedown", () => { mouse.down = true; });
+window.addEventListener("mouseup", () => { mouse.down = false; });
+window.addEventListener("blur", () => {
+  mouse.down = false;
+  Object.keys(keys).forEach((key) => { keys[key] = false; });
+});
+
+function showMessage(message) {
+  statusMessage = message;
+  statusTimer = 4;
+}
+
+function damageTaken(amount) {
+  return Math.max(1, amount * (currentSkin === "army" ? 0.75 : 1));
+}
+
+function buyUpgrade(stat) {
+  const costs = { speed: 25, damage: 30, health: 25, ammo: 20 };
+  if (!Object.prototype.hasOwnProperty.call(costs, stat)) {
+    showMessage("Upgrade options: speed, damage, health, ammo");
+    return;
+  }
+
+  const cost = costs[stat] + upgradeLevels[stat] * 15;
+  if (cash < cost) {
+    showMessage(`Not enough cash: ${stat} upgrade costs $${cost}`);
+    return;
+  }
+
+  cash -= cost;
+  playGameSound("upgrade");
+  upgradeLevels[stat]++;
+  if (stat === "speed") player.speed += 25;
+  if (stat === "damage") {
+    Object.values(weapons).forEach((weapon) => { weapon.damage += 5; });
+  }
+  if (stat === "health") {
+    player.maxHp += 20;
+    player.hp = Math.min(player.maxHp, player.hp + 20);
+  }
+  if (stat === "ammo") {
+    player.maxAmmo += 4;
+    player.ammo += 4;
+  }
+  showMessage(`${stat} upgraded! Next cost: $${cost + 15}`);
+}
+
+function showShop() {
+  const weaponList = Object.entries(weapons)
+    .map(([id, weapon]) => `${weapon.name} ${weapon.owned ? id === equippedWeapon ? "[equipped]" : "[owned]" : `$${weapon.cost}`}`)
+    .join(" | ");
+  const skinList = Object.entries(skins)
+    .map(([id, skin]) => `${id} ${skin.owned ? id === currentSkin ? "[wearing]" : "[owned]" : `$${skin.cost}`} (${skin.perk})`)
+    .join(" | ");
+  showMessage(`Store $${cash} | Weapons: ${weaponList} | Skins: ${skinList} | Nuke: $100000 | Hire Keys: $300 + $20/60s each (${keysTeam.length}/3)`);
+}
+
+function hireKeys() {
+  if (keysTeam.length >= 3) {
+    showMessage("You can hire up to 3 Keys fighters.");
+    return;
+  }
+  if (cash < 300) {
+    showMessage("Hiring a Keys fighter costs $300.");
+    return;
+  }
+  const firstHire = keysTeam.length === 0;
+  cash -= 300;
+  playGameSound("purchase");
+  if (firstHire) keyWageTimer = 60;
+  keyHireCount++;
+  keysTeam.push({
+    name: `Keys ${keyHireCount}`,
+    x: player.x + (Math.random() - 0.5) * 50,
+    y: player.y + 35,
+    r: 12,
+    hp: 100,
+    speed: 190,
+    damage: 12,
+    fireTimer: Math.random() * 0.5,
+    angle: 0,
+    color: ["#ffd166", "#9bf6ff", "#caffbf"][keysTeam.length]
+  });
+  showMessage(`Keys fighter hired! $20 wages every 60 seconds. (${keysTeam.length}/3)`);
+}
+
+function updateKeys(dt) {
+  if (keysTeam.length === 0) return;
+  keyWageTimer -= dt;
+  if (keyWageTimer <= 0) {
+    const wages = keysTeam.length * 20;
+    if (cash >= wages) {
+      cash -= wages;
+      keyWageTimer = 60;
+      showMessage(`Paid $${wages} wages to your Keys team.`);
+    } else {
+      const departed = keysTeam.pop();
+      keyWageTimer = 60;
+      showMessage(`Couldn't pay wages. ${departed.name} left the team.`);
+      return;
+    }
+  }
+
+  keysTeam.forEach((ally, index) => {
+    const followAngle = Math.atan2(player.y - ally.y, player.x - ally.x);
+    const followDistance = Math.hypot(player.x - ally.x, player.y - ally.y);
+    if (followDistance > 48 + index * 12) {
+      moveActor(ally, Math.cos(followAngle) * ally.speed * dt, Math.sin(followAngle) * ally.speed * dt);
+    }
+
+    ally.fireTimer = Math.max(0, ally.fireTimer - dt);
+    let target = null;
+    let targetDistance = 460;
+    enemies.forEach((enemy) => {
+      const distance = Math.hypot(enemy.x - ally.x, enemy.y - ally.y);
+      if (distance < targetDistance && !lineBlocked(ally.x, ally.y, enemy.x, enemy.y)) {
+        target = enemy;
+        targetDistance = distance;
+      }
+    });
+    if (target && ally.fireTimer <= 0) {
+      ally.angle = Math.atan2(target.y - ally.y, target.x - ally.x);
+      bullets.push({
+        x: ally.x, y: ally.y,
+        vx: Math.cos(ally.angle) * 650,
+        vy: Math.sin(ally.angle) * 650,
+        life: 1.4, damage: ally.damage, color: ally.color, owner: "ally"
+      });
+      ally.fireTimer = 0.55;
+      playGameSound("allyShot");
+    }
+  });
+}
+
+function buyItem(item) {
+  if (item === "keys" || item === "key") {
+    hireKeys();
+    return;
+  }
+
+  if (item === "nuke") {
+    if (cash < 100000) {
+      showMessage("The nuke costs $100,000");
+      return;
+    }
+    cash -= 100000;
+    nukeCount++;
+    playGameSound("purchase");
+    showMessage(`Nuke purchased! ${nukeCount} ready. Type "nuke" to launch it.`);
+    return;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(weapons, item)) {
+    const weapon = weapons[item];
+    if (weapon.owned) {
+      equipWeapon(item);
+      showMessage(`${weapon.name} equipped`);
+      return;
+    }
+    if (cash < weapon.cost) {
+      showMessage(`${weapon.name} costs $${weapon.cost}`);
+      return;
+    }
+    cash -= weapon.cost;
+    playGameSound("purchase");
+    weapon.owned = true;
+    equipWeapon(item);
+    showMessage(`${weapon.name} purchased and equipped`);
+    return;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(skins, item)) {
+    const skin = skins[item];
+    if (skin.owned) {
+      currentSkin = item;
+      showMessage(`${item} skin equipped: ${skin.perk}`);
+      return;
+    }
+    if (cash < skin.cost) {
+      showMessage(`${item} skin costs $${skin.cost}`);
+      return;
+    }
+    cash -= skin.cost;
+    playGameSound("purchase");
+    skin.owned = true;
+    currentSkin = item;
+    showMessage(`${item} skin purchased: ${skin.perk}`);
+    return;
+  }
+  showMessage('Unknown item. Type "shop" to see what is available.');
+}
+
+function equipWeapon(item) {
+  equippedWeapon = item;
+  player.maxAmmo = item === "shotgun" ? 28 : item === "machinegun" ? 120 : item === "rifle" ? 48 : 12;
+  player.ammo = player.maxAmmo;
+}
+
+function launchNuke() {
+  if (nukeCount <= 0) {
+    showMessage('No nuke in inventory. Type "buy nuke" in the shop.');
+    return;
+  }
+  nukeCount--;
+  playGameSound("nuke");
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const enemy = enemies[i];
+    if (enemy.isBoss) {
+      enemy.hp -= Math.ceil(enemy.maxHp * 0.6);
+      if (enemy.hp <= 0) defeatBoss(i);
+    } else {
+      killEnemy(i);
+    }
+  }
+  explosions.push({ x: player.x, y: player.y, radius: 950, life: 1.2, duration: 1.2, nuke: true });
+  showMessage("NUKE! All regular enemies eliminated; bosses take heavy damage.");
+}
+
+cmdInput.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const parts = cmdInput.value.trim().toLowerCase().split(/\s+/);
+  const command = parts[0];
+  if (command === "god") godMode = !godMode;
+  else if (command === "refill") {
+    player.hp = player.maxHp;
+    player.ammo = player.maxAmmo;
+    player.ultCharge = 100;
+    showMessage("Health, ammo, and special refilled");
+  } else if (command === "spawn") spawnEnemy();
+  else if (command === "clear") enemies.length = 0;
+  else if (command === "upgrade") buyUpgrade(parts[1]);
+  else if (command === "shop" || command === "store") showShop();
+  else if (command === "buy") {
+    const item = parts[1] === "skin" || parts[1] === "weapon" ? parts[2] : parts[1];
+    buyItem(item);
+  }
+  else if (command === "hire" && (parts[1] === "keys" || parts[1] === "key")) hireKeys();
+  else if (command === "equip" && parts[1] === "skin") buyItem(parts[2]);
+  else if (command === "nuke") launchNuke();
+  else if (command === "medkit") buyMedkit();
+  else if (command === "level" && godMode) advanceLevel();
+  else if (command === "help") showMessage('Commands: store, buy <item>, buy weapon/skin <item>, hire keys, medkit, nuke, upgrade <stat>');
+  else if (command) showMessage("Unknown command. Type help for commands.");
+  cmdInput.value = "";
+  term.style.display = "none";
+});
+
+function spawnEnemy() {
+  if (gameWon || bossActive || enemies.length >= 14) return;
+  let x = player.x;
+  let y = player.y;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const angle = Math.random() * Math.PI * 2;
+    const distance = 440 + Math.random() * 280;
+    x = Math.max(30, Math.min(WORLD_WIDTH - 30, player.x + Math.cos(angle) * distance));
+    y = Math.max(30, Math.min(WORLD_HEIGHT - 30, player.y + Math.sin(angle) * distance));
+    if (!blockedAt(x, y, 16)) break;
+  }
+  if (blockedAt(x, y, 16)) return;
+  const enemyTypes = mapId === 0
+    ? [{ name: "Ravager", hp: 1, speed: 1, damage: 1, color: "#e04f5f" }]
+    : [
+      { name: "Scavenger", hp: 0.75, speed: 1.5, damage: 0.8, color: "#e3a331" },
+      { name: "Brute", hp: 1.65, speed: 0.65, damage: 1.6, color: "#a83b48" },
+      { name: "Wraith", hp: 0.9, speed: 1.15, damage: 1, color: "#9b77d1" }
+    ];
+  const type = enemyTypes[Math.floor(Math.random() * enemyTypes.length)];
+  const baseHp = Math.ceil((30 + level * 5) * type.hp);
+  enemies.push({
+    x, y, r: 14, hp: baseHp, maxHp: baseHp,
+    speed: (85 + Math.random() * 30 + Math.min(level, 30) * 1.5) * type.speed,
+    damage: Math.ceil((25 + Math.min(level, 50)) * type.damage),
+    kind: type.name, color: type.color,
+    attackTimer: 1.5 + Math.random() * 2,
+    angle: Math.random() * Math.PI * 2, patrolTimer: 1 + Math.random() * 2,
+    alertTimer: 0, targetX: x, targetY: y
+  });
+}
+
+function spawnBoss() {
+  let x = player.x;
+  let y = player.y;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const angle = Math.random() * Math.PI * 2;
+    const distance = 520 + Math.random() * 180;
+    x = Math.max(50, Math.min(WORLD_WIDTH - 50, player.x + Math.cos(angle) * distance));
+    y = Math.max(50, Math.min(WORLD_HEIGHT - 50, player.y + Math.sin(angle) * distance));
+    if (!blockedAt(x, y, 34)) break;
+  }
+  if (blockedAt(x, y, 34)) {
+    showMessage(`Level ${level} boss is near, but couldn't find a clear spawn spot.`);
+    return;
+  }
+  const finalBoss = mapId === 0 ? level === 101 : level === 150;
+  const maxHp = (finalBoss ? 5200 : 1400 + level * 55);
+  const bossName = mapId === 0
+    ? finalBoss ? "TOWNBREAKER" : `BOSS - LEVEL ${level}`
+    : finalBoss ? "THE NULL KING" : "ASHFANG";
+  enemies.push({
+    x, y, r: finalBoss ? 34 : 27, hp: maxHp, maxHp,
+    speed: finalBoss ? 118 : 76 + level * 0.35,
+    damage: finalBoss ? 55 : 35 + level,
+    kind: bossName,
+    isBoss: true, finalBoss, angle: Math.atan2(player.y - y, player.x - x),
+    patrolTimer: 1, alertTimer: 0, targetX: player.x, targetY: player.y,
+    attackTimer: 2
+  });
+  bossActive = true;
+  playGameSound("bossAlert");
+  showMessage(finalBoss
+    ? mapId === 0 ? "FINAL BOSS: The Townbreaker has arrived!" : "FINAL BOSS: The Null King has arrived!"
+    : mapId === 1 ? "ASHFANG, the Wastes boss, is hunting you!"
+    : `LEVEL ${level} BOSS! Defeat it to continue.`);
+}
+
+function advanceLevel() {
+  level++;
+  levelKills = 0;
+  playGameSound("levelUp");
+  enemies.forEach((enemy) => {
+    if (!enemy.isBoss) {
+      enemy.hp = Math.ceil(enemy.hp * 1.15);
+      enemy.speed += 3;
+      enemy.damage += 2;
+    }
+  });
+  showMessage(`${mapId === 0 ? "Town" : "Ashfall"} level ${level}! Enemies are stronger.`);
+  const bossLevels = mapId === 0 ? [25, 50, 75, 101] : [125, 150];
+  if (bossLevels.includes(level)) spawnBoss();
+}
+
+function unlockAshfallMap() {
+  mapId = 1;
+  level = 102;
+  levelKills = 0;
+  bossActive = false;
+  gameWon = false;
+  enemies.length = 0;
+  bullets.length = 0;
+  crates.length = 0;
+  explosions.length = 0;
+  setupMap();
+  player.x = WORLD_WIDTH / 2;
+  player.y = 770;
+  player.hp = player.maxHp;
+  player.ultCharge = 100;
+  spawnTimer = 4;
+  crateTimer = 2;
+  keysTeam.forEach((ally, index) => {
+    ally.x = player.x - 30 - index * 24;
+    ally.y = player.y + 30;
+  });
+  showMessage("ASHFALL WASTES unlocked! New enemies, a new town, and two new bosses await.");
+}
+
+function defeatBoss(index) {
+  const boss = enemies[index];
+  if (!boss || !boss.isBoss) return;
+  enemies.splice(index, 1);
+  playGameSound("bossDeath");
+  bossActive = false;
+  const reward = (boss.finalBoss ? 25000 : 1000 + level * 50) *
+    (currentSkin === "fox" ? 1.25 : 1);
+  const paidReward = Math.floor(reward);
+  cash += paidReward;
+  kills++;
+  player.ultCharge = 100;
+  showMessage(`${boss.finalBoss ? "Final boss defeated" : "Boss defeated"}! +$${paidReward}`);
+  if (boss.finalBoss) {
+    if (mapId === 0) {
+      unlockAshfallMap();
+    } else {
+      gameWon = true;
+      playGameSound("victory");
+      statusMessage = `ASHFALL SAVED! The Null King fell at level ${level}. You completed both maps!`;
+      statusTimer = 1000000;
+    }
+  }
+}
+
+function buyMedkit() {
+  if (cash < 5) {
+    showMessage("A medkit costs $5");
+    return;
+  }
+  if (player.hp >= player.maxHp) {
+    showMessage("Your health is already full.");
+    return;
+  }
+  cash -= 5;
+  player.hp = Math.min(player.maxHp, player.hp + 40);
+  playGameSound("heal");
+  showMessage("Medkit used: +40 health for $5");
+}
+
+function spawnCrate() {
+  if (crates.length >= 8 || buildings.length === 0) return;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const building = buildings[Math.floor(Math.random() * buildings.length)];
+    const x = building.x + 30 + Math.random() * (building.width - 60);
+    const y = building.y + 30 + Math.random() * (building.height - 60);
+    if (hitsWall(x, y, 15)) continue;
+    const roll = Math.random();
+    const type = roll < 0.35 ? "ammo"
+      : roll < 0.65 ? "cash"
+      : roll < 0.82 ? "bomb"
+      : roll < 0.92 ? "medkit"
+      : "cash";
+    crates.push({ x, y, r: 13, type, buildingType: building.type });
+    return;
+  }
+}
+
+function angleDifference(a, b) {
+  return Math.atan2(Math.sin(a - b), Math.cos(a - b));
+}
+
+function lineBlocked(x1, y1, x2, y2) {
+  const distance = Math.hypot(x2 - x1, y2 - y1);
+  const minX = Math.min(x1, x2) - 2;
+  const maxX = Math.max(x1, x2) + 2;
+  const minY = Math.min(y1, y2) - 2;
+  const maxY = Math.max(y1, y2) + 2;
+  const nearbyWalls = buildings.flatMap((building) => building.walls)
+    .filter((wall) =>
+      wall.x <= maxX && wall.x + wall.width >= minX &&
+      wall.y <= maxY && wall.y + wall.height >= minY
+    );
+  const nearbyTrees = trees.filter((tree) =>
+    tree.x + tree.radius >= minX && tree.x - tree.radius <= maxX &&
+    tree.y + tree.radius >= minY && tree.y - tree.radius <= maxY
+  );
+  const steps = Math.ceil(distance / 12);
+  for (let step = 1; step < steps; step++) {
+    const t = step / steps;
+    const x = x1 + (x2 - x1) * t;
+    const y = y1 + (y2 - y1) * t;
+    if (nearbyWalls.some((wall) => circleHitsRect(x, y, 1, wall)) ||
+        nearbyTrees.some((tree) => Math.hypot(x - tree.x, y - tree.y) < tree.radius * 0.58 + 1)) return true;
+  }
+  return false;
+}
+
+function killEnemy(index) {
+  const enemy = enemies[index];
+  if (!enemy) return;
+  if (enemy.isBoss) {
+    defeatBoss(index);
+    return;
+  }
+  enemies.splice(index, 1);
+  playGameSound("enemyKill");
+  kills++;
+  const baseBounty = 12 + Math.floor(Math.random() * 9) + Math.min(level, 50) * 2;
+  const bounty = Math.floor(baseBounty * (currentSkin === "fox" ? 1.25 : 1));
+  cash += bounty;
+  levelKills++;
+  player.ultCharge = Math.min(100, player.ultCharge + 10);
+  const finalLevel = mapId === 0 ? 101 : 150;
+  if (levelKills >= 5 && level < finalLevel) {
+    advanceLevel();
+  } else {
+    showMessage(`Enemy defeated: +$${bounty} bounty | ${kills} total kills`);
+  }
+}
+
+function detonateCrate(crate) {
+  playGameSound("explosion");
+  const blastRadius = 115;
+  explosions.push({ x: crate.x, y: crate.y, radius: blastRadius, life: 0.35 });
+  if (Math.hypot(player.x - crate.x, player.y - crate.y) <= blastRadius && !godMode) {
+    const damage = damageTaken(35);
+    player.hp = Math.max(0, player.hp - damage);
+    playGameSound("playerHit");
+    showMessage(`Bomb trap! You took ${damage} damage`);
+  } else {
+    showMessage("Bomb trap! Keep your distance from crates marked !");
+  }
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const enemy = enemies[i];
+    if (Math.hypot(enemy.x - crate.x, enemy.y - crate.y) <= blastRadius) {
+      enemy.hp -= 45;
+      if (enemy.hp <= 0) killEnemy(i);
+    }
+  }
+}
+
+function drawTown() {
+  ctx.fillStyle = mapId === 0 ? "#527b43" : "#65544f";
+  ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+
+  const grassShades = mapId === 0
+    ? ["#5d884b", "#608b4e", "#4c753e"]
+    : ["#856044", "#76533f", "#594b48"];
+  grass.forEach((patch) => {
+    ctx.fillStyle = grassShades[patch.shade];
+    ctx.fillRect(patch.x, patch.y, patch.size, patch.size);
+  });
+
+  ctx.fillStyle = mapId === 0 ? "#817d6a" : "#4d4a4b";
+  ROAD_XS.forEach((x) => ctx.fillRect(x, 0, ROAD_WIDTH, WORLD_HEIGHT));
+  ROAD_YS.forEach((y) => ctx.fillRect(0, y, WORLD_WIDTH, ROAD_WIDTH));
+  ctx.fillStyle = mapId === 0 ? "#a69b78" : "#80736a";
+  ROAD_XS.forEach((x) => ctx.fillRect(x + 7, 0, ROAD_WIDTH - 14, WORLD_HEIGHT));
+  ROAD_YS.forEach((y) => ctx.fillRect(0, y + 7, WORLD_WIDTH, ROAD_WIDTH - 14));
+
+  ctx.fillStyle = mapId === 0 ? "#267f9e" : "#a64e32";
+  ctx.fillRect(0, RIVER_TOP, WORLD_WIDTH, RIVER_BOTTOM - RIVER_TOP);
+  ctx.fillStyle = mapId === 0 ? "rgba(151, 226, 221, 0.28)" : "rgba(255, 190, 90, 0.28)";
+  for (let x = 0; x < WORLD_WIDTH; x += 125) {
+    const waveY = RIVER_TOP + 24 + Math.sin(x * 0.018) * 9;
+    ctx.fillRect(x, waveY, 62, 3);
+    ctx.fillRect(x + 48, RIVER_TOP + 78 + Math.cos(x * 0.014) * 8, 36, 2);
+  }
+  ROAD_XS.forEach((x) => {
+    ctx.fillStyle = "#9c927a";
+    ctx.fillRect(x - 9, RIVER_TOP, ROAD_WIDTH + 18, RIVER_BOTTOM - RIVER_TOP);
+    ctx.fillStyle = "#c1b292";
+    ctx.fillRect(x, RIVER_TOP, ROAD_WIDTH, RIVER_BOTTOM - RIVER_TOP);
+    ctx.fillStyle = "#837a68";
+    ctx.fillRect(x + 9, RIVER_TOP, 5, RIVER_BOTTOM - RIVER_TOP);
+    ctx.fillRect(x + ROAD_WIDTH - 14, RIVER_TOP, 5, RIVER_BOTTOM - RIVER_TOP);
+  });
+
+  buildings.forEach((building) => {
+    ctx.fillStyle = "rgba(0, 0, 0, 0.2)";
+    ctx.fillRect(building.x + 8, building.y + 10, building.width, building.height);
+    ctx.fillStyle = building.floor;
+    ctx.fillRect(building.x + 5, building.y + 5, building.width - 10, building.height - 10);
+    ctx.fillStyle = "rgba(255,255,255,0.07)";
+    for (let y = building.y + 22; y < building.y + building.height - 15; y += 28) {
+      ctx.fillRect(building.x + 14, y, building.width - 28, 1);
+    }
+
+    ctx.fillStyle = "#665b4c";
+    building.walls.forEach((wall) => ctx.fillRect(wall.x, wall.y, wall.width, wall.height));
+    ctx.fillStyle = "#d4b68a";
+    ctx.fillRect(building.x + building.width / 2 - 25, building.y + building.height - 12, 50, 5);
+
+    const sign = building.type.toUpperCase();
+    ctx.fillStyle = building.type === "market" ? "#e1c345"
+      : building.type === "cafe" ? "#d48b64"
+      : building.type === "clinic" ? "#e4ece0"
+      : building.type === "shop" ? "#d9c985"
+      : "#c2b9a0";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(sign, building.x + building.width / 2, building.y + 21);
+  });
+
+  const treeColors = ["#315c38", "#3b6d3e", "#467747"];
+  trees.forEach((tree) => {
+    ctx.fillStyle = "#514431";
+    ctx.fillRect(tree.x - 4, tree.y + 1, 8, tree.radius * 0.8);
+    ctx.fillStyle = treeColors[tree.shade];
+    ctx.beginPath();
+    ctx.arc(tree.x, tree.y, tree.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(180, 214, 125, 0.25)";
+    ctx.beginPath();
+    ctx.arc(tree.x - tree.radius * 0.25, tree.y - tree.radius * 0.3, tree.radius * 0.48, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
+function drawCrate(crate) {
+  const colors = { ammo: "#4cc9f0", cash: "#8ac926", bomb: "#ff7b00", medkit: "#f4f1de" };
+  ctx.fillStyle = "rgba(0,0,0,0.25)";
+  ctx.fillRect(crate.x - crate.r + 3, crate.y - crate.r + 4, crate.r * 2, crate.r * 2);
+  ctx.fillStyle = colors[crate.type];
+  ctx.fillRect(crate.x - crate.r, crate.y - crate.r, crate.r * 2, crate.r * 2);
+  ctx.strokeStyle = "#27251f";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(crate.x - crate.r, crate.y - crate.r, crate.r * 2, crate.r * 2);
+  ctx.fillStyle = crate.type === "medkit" ? "#d83a4e" : "#171914";
+  ctx.font = "bold 15px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(crate.type === "ammo" ? "A" : crate.type === "cash" ? "$" : crate.type === "medkit" ? "+" : "!", crate.x, crate.y);
+}
+
+function spawnTimerDelay() {
+  return Math.max(2.4, 5.5 - (level - 1) * 0.06) + Math.random() * 1.5;
+}
+
+let spawnTimer = 2;
+let crateTimer = 3;
+let last = performance.now();
+
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  statusTimer = Math.max(0, statusTimer - dt);
+
+  let dx = 0, dy = 0;
+  if (keys["w"]) dy -= 1;
+  if (keys["s"]) dy += 1;
+  if (keys["a"]) dx -= 1;
+  if (keys["d"]) dx += 1;
+  if (dx || dy) {
+    const length = Math.hypot(dx, dy);
+    const speed = player.speed * (currentSkin === "furry" ? 1.2 : 1);
+    moveActor(player, (dx / length) * speed * dt, (dy / length) * speed * dt);
+  }
+
+  updateKeys(dt);
+
+  if (player.dashCooldown > 0) player.dashCooldown -= dt;
+  if (player.fireTimer > 0) player.fireTimer -= dt;
+
+  const aim = screenToWorld(mouse.x, mouse.y);
+  if (mouse.down && player.fireTimer <= 0 && player.ammo > 0 && !player.reloading) {
+    const angle = Math.atan2(aim.y - player.y, aim.x - player.x);
+    fireWeapon(angle);
+    player.ammo--;
+    player.fireTimer = weapons[equippedWeapon].fireRate * (currentSkin === "neon" ? 0.8 : 1);
+  }
+
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnEnemy();
+    spawnTimer = spawnTimerDelay();
+  }
+  crateTimer -= dt;
+  if (crateTimer <= 0) {
+    spawnCrate();
+    crateTimer = 8;
+  }
+
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const bullet = bullets[i];
+    const nextX = bullet.x + bullet.vx * dt;
+    const nextY = bullet.y + bullet.vy * dt;
+    bullet.life -= dt;
+    if (blockedAt(nextX, nextY, 3) || bullet.life <= 0) {
+      bullets.splice(i, 1);
+    } else {
+      bullet.x = nextX;
+      bullet.y = nextY;
+    }
+  }
+
+  for (let i = crates.length - 1; i >= 0; i--) {
+    const crate = crates[i];
+    if (Math.hypot(player.x - crate.x, player.y - crate.y) > player.r + crate.r) continue;
+    if (crate.type === "medkit") {
+      if (cash < 5) {
+        if (!crate.deniedMessage) showMessage("Medkit crate costs $5. Collect cash first.");
+        crate.deniedMessage = true;
+        continue;
+      }
+      if (player.hp >= player.maxHp) {
+        if (!crate.deniedMessage) showMessage("Medkit crate costs $5; your health is full.");
+        crate.deniedMessage = true;
+        continue;
+      }
+      cash -= 5;
+      player.hp = Math.min(player.maxHp, player.hp + 40);
+      crates.splice(i, 1);
+      playGameSound("heal");
+      showMessage("Medkit crate: +40 health for $5");
+      continue;
+    }
+    crates.splice(i, 1);
+    if (crate.type === "ammo") {
+      const gained = Math.min(8, player.maxAmmo - player.ammo);
+      player.ammo += gained;
+      playGameSound("ammoPickup");
+      showMessage(gained ? `Ammo crate: +${gained} rounds` : "Ammo crate found, but your ammo is full");
+    } else if (crate.type === "cash") {
+      const found = 10 + Math.floor(Math.random() * 21);
+      cash += found;
+      playGameSound("cashPickup");
+      showMessage(`Cash crate: +$${found} | Use "upgrade speed" at the terminal`);
+    } else {
+      detonateCrate(crate);
+    }
+  }
+
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const enemy = enemies[i];
+    if (!enemy) continue;
+    const distance = Math.hypot(player.x - enemy.x, player.y - enemy.y);
+    const toPlayer = Math.atan2(player.y - enemy.y, player.x - enemy.x);
+    const canSeePlayer = (enemy.isBoss || distance <= visionRange) &&
+      Math.abs(angleDifference(toPlayer, enemy.angle)) <= visionHalfAngle &&
+      !lineBlocked(enemy.x, enemy.y, player.x, player.y);
+
+    if (canSeePlayer) {
+      enemy.angle = toPlayer;
+      enemy.targetX = player.x;
+      enemy.targetY = player.y;
+      enemy.alertTimer = 2.5;
+    } else if (enemy.alertTimer > 0) {
+      enemy.alertTimer = Math.max(0, enemy.alertTimer - dt);
+    }
+
+    let moveAngle;
+    let moveSpeed;
+    if (enemy.alertTimer > 0) {
+      moveAngle = Math.atan2(enemy.targetY - enemy.y, enemy.targetX - enemy.x);
+      enemy.angle = moveAngle;
+      moveSpeed = enemy.speed * 1.2;
+    } else {
+      enemy.patrolTimer -= dt;
+      if (enemy.patrolTimer <= 0) {
+        enemy.angle += (Math.random() - 0.5) * Math.PI;
+        enemy.patrolTimer = 1 + Math.random() * 2;
+      }
+      moveAngle = enemy.angle;
+      moveSpeed = enemy.speed * 0.2;
+    }
+    moveActor(enemy, Math.cos(moveAngle) * moveSpeed * dt, Math.sin(moveAngle) * moveSpeed * dt);
+
+    if (enemy.isBoss) {
+      enemy.attackTimer -= dt;
+      if (enemy.attackTimer <= 0 && distance < 680) {
+        playGameSound("enemyShot");
+        const shotAngle = Math.atan2(player.y - enemy.y, player.x - enemy.x);
+        const projectileCount = enemy.finalBoss ? 5 : 3;
+        for (let shot = 0; shot < projectileCount; shot++) {
+          const spread = (shot - (projectileCount - 1) / 2) * 0.18;
+          const angle = shotAngle + spread;
+          bullets.push({
+            x: enemy.x, y: enemy.y,
+            vx: Math.cos(angle) * (enemy.finalBoss ? 320 : 260),
+            vy: Math.sin(angle) * (enemy.finalBoss ? 320 : 260),
+            life: 2.2, damage: enemy.finalBoss ? 20 : 12, color: "#ff4561", owner: "enemy"
+          });
+        }
+        enemy.attackTimer = enemy.finalBoss ? 1.05 : 1.65;
+      }
+    }
+
+    if (enemy.kind === "Wraith" && enemy.alertTimer > 0) {
+      enemy.attackTimer -= dt;
+      if (enemy.attackTimer <= 0 && distance < 620 && !lineBlocked(enemy.x, enemy.y, player.x, player.y)) {
+        playGameSound("enemyShot");
+        const shotAngle = Math.atan2(player.y - enemy.y, player.x - enemy.x);
+        bullets.push({
+          x: enemy.x, y: enemy.y,
+          vx: Math.cos(shotAngle) * 250, vy: Math.sin(shotAngle) * 250,
+          life: 2.4, damage: Math.ceil(enemy.damage * 0.55), color: "#c199ff", owner: "enemy"
+        });
+        enemy.attackTimer = 2.1;
+      }
+    }
+
+    if (distance < player.r + enemy.r && !godMode) {
+      player.hp = Math.max(0, player.hp - damageTaken(enemy.damage) * dt);
+      playGameSound("playerHit");
+    }
+
+    for (let j = bullets.length - 1; j >= 0; j--) {
+      const bullet = bullets[j];
+      if (bullet.owner !== "player" && bullet.owner !== "ally") continue;
+      if (Math.hypot(bullet.x - enemy.x, bullet.y - enemy.y) < enemy.r + 4) {
+        enemy.hp -= bullet.damage;
+        bullets.splice(j, 1);
+        playGameSound(enemy.isBoss ? "bossHit" : "enemyHit");
+        if (enemy.hp <= 0) {
+          if (enemy.isBoss) defeatBoss(i);
+          else killEnemy(i);
+          break;
+        }
+      }
+    }
+  }
+
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const bullet = bullets[i];
+    if (bullet.owner !== "enemy") continue;
+    if (Math.hypot(bullet.x - player.x, bullet.y - player.y) < player.r + 4) {
+      if (!godMode) player.hp = Math.max(0, player.hp - damageTaken(bullet.damage));
+      if (!godMode) playGameSound("playerHit");
+      bullets.splice(i, 1);
+    }
+  }
+
+  for (let i = explosions.length - 1; i >= 0; i--) {
+    explosions[i].life -= dt;
+    if (explosions[i].life <= 0) explosions.splice(i, 1);
+  }
+
+  const camera = cameraPosition();
+  ctx.fillStyle = "#527b43";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.translate(-camera.x, -camera.y);
+  drawTown();
+
+  crates.forEach(drawCrate);
+  enemies.forEach((enemy) => {
+    ctx.beginPath();
+    ctx.moveTo(enemy.x, enemy.y);
+    ctx.arc(enemy.x, enemy.y, visionRange, enemy.angle - visionHalfAngle, enemy.angle + visionHalfAngle);
+    ctx.closePath();
+    ctx.fillStyle = enemy.alertTimer > 0 ? "rgba(255, 75, 75, 0.13)" : "rgba(255, 230, 120, 0.1)";
+    ctx.fill();
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.fillRect(enemy.x - enemy.r + 4, enemy.y - enemy.r + 6, enemy.r * 2, enemy.r * 2);
+    ctx.fillStyle = enemy.isBoss ? enemy.finalBoss ? "#7a286d" : "#a32d39"
+      : enemy.color || (enemy.alertTimer > 0 ? "#ff725e" : "#e04f5f");
+    ctx.fillRect(enemy.x - enemy.r, enemy.y - enemy.r, enemy.r * 2, enemy.r * 2);
+    if (enemy.isBoss) {
+      ctx.strokeStyle = enemy.finalBoss ? "#ffd166" : "#ff9f68";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(enemy.x - enemy.r, enemy.y - enemy.r, enemy.r * 2, enemy.r * 2);
+      ctx.fillStyle = "#171717";
+      ctx.fillRect(enemy.x - 42, enemy.y - enemy.r - 14, 84, 7);
+      ctx.fillStyle = enemy.finalBoss ? "#ffd166" : "#ff5d5d";
+      ctx.fillRect(enemy.x - 41, enemy.y - enemy.r - 13, 82 * Math.max(0, enemy.hp / enemy.maxHp), 5);
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 11px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(enemy.kind, enemy.x, enemy.y - enemy.r - 23);
+    }
+  });
+
+  explosions.forEach((explosion) => {
+    ctx.beginPath();
+    ctx.arc(explosion.x, explosion.y, explosion.radius * (1 - explosion.life / (explosion.duration || 0.35)), 0, Math.PI * 2);
+    ctx.fillStyle = explosion.nuke ? "rgba(255, 245, 120, 0.48)" : "rgba(255, 123, 0, 0.35)";
+    ctx.fill();
+  });
+
+  const skin = skins[currentSkin];
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.fillRect(player.x - player.r + 4, player.y - player.r + 6, player.r * 2, player.r * 2);
+  if (skin.style === "furry" || skin.style === "fox") {
+    ctx.fillStyle = skin.color;
+    ctx.beginPath();
+    ctx.moveTo(player.x - 11, player.y - 7);
+    ctx.lineTo(player.x - 12, player.y - 23);
+    ctx.lineTo(player.x - 2, player.y - 13);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(player.x + 11, player.y - 7);
+    ctx.lineTo(player.x + 12, player.y - 23);
+    ctx.lineTo(player.x + 2, player.y - 13);
+    ctx.closePath();
+    ctx.fill();
+    if (skin.style === "fox") {
+      ctx.fillStyle = "#f4d6a0";
+      ctx.fillRect(player.x - 9, player.y + 2, 18, 7);
+    }
+  }
+  ctx.fillStyle = skin.color;
+  ctx.fillRect(player.x - player.r, player.y - player.r, player.r * 2, player.r * 2);
+  if (skin.style === "army") {
+    ctx.fillStyle = "#34452b";
+    ctx.fillRect(player.x - player.r, player.y - player.r - 3, player.r * 2, 7);
+  } else if (skin.style === "neon") {
+    ctx.strokeStyle = "#f4a8ff";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(player.x - player.r, player.y - player.r, player.r * 2, player.r * 2);
+  }
+  keysTeam.forEach((ally) => {
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.fillRect(ally.x - ally.r + 3, ally.y - ally.r + 4, ally.r * 2, ally.r * 2);
+    ctx.fillStyle = ally.color;
+    ctx.fillRect(ally.x - ally.r, ally.y - ally.r, ally.r * 2, ally.r * 2);
+    ctx.fillStyle = "#191919";
+    ctx.font = "bold 9px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("K", ally.x, ally.y);
+  });
+  bullets.forEach((bullet) => {
+    ctx.fillStyle = bullet.color || "#ffd166";
+    const size = bullet.owner === "enemy" ? 7 : 5;
+    ctx.fillRect(bullet.x - size / 2, bullet.y - size / 2, size, size);
+  });
+  ctx.restore();
+
+  const message = gameWon ? statusMessage : statusTimer > 0
+    ? statusMessage
+    : 'WASD move | Mouse shoot | Space dash | R reload | Q special | ~ store';
+  const mapName = mapId === 0 ? "Greenvale" : "Ashfall Wastes";
+  hud.innerHTML = `${mapName} | LVL: ${level} (${levelKills}/5) | HP: ${Math.ceil(player.hp)}/${player.maxHp} | ${weapons[equippedWeapon].name}: ${player.reloading ? "RELOADING..." : player.ammo + "/" + player.maxAmmo} | ULT [Q]: ${player.ultCharge}% | CASH: $${cash} | KILLS: ${kills} | KEYS: ${keysTeam.length} | NUKES: ${nukeCount} | SKIN: ${currentSkin}<br>${message}`;
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
